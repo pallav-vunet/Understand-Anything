@@ -81,7 +81,7 @@ try {
   core = await import(pathToFileURL(resolve(pluginRoot, 'packages/core/dist/index.js')).href);
 }
 
-const { TreeSitterPlugin, PluginRegistry, builtinLanguageConfigs, registerAllParsers } = core;
+const { TreeSitterPlugin, PluginRegistry, builtinLanguageConfigs, registerAllParsers, parseCargoManifest } = core;
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -300,6 +300,67 @@ async function loadGoModules(projectRoot, files) {
 }
 
 /**
+ * Load every `Cargo.toml` discovered in the input file list and build a map
+ * from crate identifier to the crate's source directory. Mirrors
+ * loadGoModules.
+ *
+ * The crate identifier used in `use <ident>::...` is `[lib].name` if present,
+ * else `[package].name` with hyphens replaced by underscores. The source dir
+ * is `<cargo-dir>/<dirname([lib].path ?? 'src/lib.rs')>` — i.e. `src/` even
+ * when the crate root is overridden to `src/mod.rs`. `srcDirs` collects every
+ * crate's source dir so findRustCrateSrc can locate the importer's own crate.
+ *
+ * On parse failure for a specific Cargo.toml, buffers a Warning: and skips it.
+ * Virtual manifests (workspace roots with no [package]/[lib]) yield null and
+ * are skipped.
+ */
+async function loadCargoCrates(projectRoot, files) {
+  const crates = new Map();   // crateIdent -> srcDir
+  const srcDirs = new Set();  // every crate srcDir
+  const warnings = [];
+  const candidates = [];
+  for (const f of files) {
+    const p = toPosix(f.path);
+    const base = p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p;
+    if (base !== 'Cargo.toml') continue;
+    const absPath = join(projectRoot, p);
+    if (!existsSync(absPath)) continue;
+    candidates.push({ key: p, absPath });
+  }
+  const reads = await readFilesParallel(candidates);
+  for (const { key: p, raw, err } of reads) {
+    if (err) continue;
+    let info;
+    try {
+      info = parseCargoManifest(raw);
+    } catch (e) {
+      warnings.push(
+        `Warning: extract-import-map: Cargo.toml at ${join(projectRoot, p)} ` +
+        `failed to parse (${e.message}) — cross-crate imports for this crate unresolved\n`,
+      );
+      continue;
+    }
+    if (!info) continue;
+    const ident = info.libName
+      ?? (info.packageName ? info.packageName.replaceAll('-', '_') : null);
+    if (!ident) continue;
+    const cargoDir = dirOf(p);
+    const rootRel = info.libPath ?? 'src/lib.rs';
+    const srcDir = resolveRelative(cargoDir, posix.dirname(rootRel));
+    if (crates.has(ident)) {
+      warnings.push(
+        `Warning: extract-import-map: duplicate Rust crate identifier '${ident}' ` +
+        `(keeping first) — check the workspace for clashing [lib] names\n`,
+      );
+      continue;
+    }
+    crates.set(ident, srcDir);
+    srcDirs.add(srcDir);
+  }
+  return { crates, srcDirs, warnings };
+}
+
+/**
  * Walk up from `startDir` (project-relative POSIX, '' for project root)
  * and return the DEEPEST ancestor directory that exists as a key in
  * `configMap`, or undefined if no ancestor matches.
@@ -356,17 +417,21 @@ async function buildResolutionContext(projectRoot, files) {
   // flaky. Drain the buffers in canonical order *after* Promise.all, so
   // a fixture with `(malformed tsconfig.json, malformed composer.json)`
   // always emits `tsconfig…\ncomposer…\n`, never the reverse.
-  const [tsResult, goResult, phpResult] = await Promise.all([
+  const [tsResult, goResult, phpResult, cargoResult] = await Promise.all([
     loadTsConfigs(projectRoot, files),
     loadGoModules(projectRoot, files),
     loadPhpAutoloads(projectRoot, files),
+    loadCargoCrates(projectRoot, files),
   ]);
   for (const w of tsResult.warnings) process.stderr.write(w);
   for (const w of goResult.warnings) process.stderr.write(w);
   for (const w of phpResult.warnings) process.stderr.write(w);
+  for (const w of cargoResult.warnings) process.stderr.write(w);
   const tsConfigs = tsResult.configs;
   const goModules = goResult.modules;
   const phpAutoloads = phpResult.autoloads;
+  const rustCrates = cargoResult.crates;
+  const rustCrateSrcDirs = cargoResult.srcDirs;
 
   // Index .go files by their parent directory so the Go resolver can
   // expand a package-level import to all member .go files in O(1).
@@ -398,6 +463,8 @@ async function buildResolutionContext(projectRoot, files) {
     kotlinIndex,
     csIndex,
     phpAutoloads,
+    rustCrates,
+    rustCrateSrcDirs,
     // Dedupe Sets for one-time-per-file warnings. Keyed by importer file
     // path. Mutated by resolvers.
     _warnedNoRustCrateRoot: new Set(),
@@ -1264,19 +1331,33 @@ function probeRustModule(base, fileSet) {
  * inside `src/`, the next iteration up reaches the package dir and the
  * `<package>/src/lib.rs` probe catches it.
  */
-function findRustCrateSrc(importerDir, fileSet) {
+function findRustCrateSrc(importerDir, ctx) {
+  // Manifest-driven: return the crate srcDir (from Cargo.toml) that is the
+  // deepest ancestor of (or equal to) the importer. This honors [lib].path
+  // crate-root overrides that the lib.rs/main.rs probe below would miss.
+  if (ctx.rustCrateSrcDirs && ctx.rustCrateSrcDirs.size > 0) {
+    let best = null;
+    for (const srcDir of ctx.rustCrateSrcDirs) {
+      if (importerDir === srcDir || importerDir.startsWith(`${srcDir}/`)) {
+        if (best === null || srcDir.length > best.length) best = srcDir;
+      }
+    }
+    if (best !== null) return best;
+  }
+  // Fallback: probe for a conventional crate root when no manifest is present
+  // (single-file or non-Cargo layouts).
   const parts = importerDir.split('/').filter(Boolean);
   for (let i = parts.length; i >= 0; i--) {
     const ancestor = parts.slice(0, i).join('/');
     const childSrc = ancestor ? `${ancestor}/src` : 'src';
-    if (fileSet.has(`${childSrc}/lib.rs`) || fileSet.has(`${childSrc}/main.rs`)) {
+    if (ctx.fileSet.has(`${childSrc}/lib.rs`) || ctx.fileSet.has(`${childSrc}/main.rs`)) {
       return childSrc;
     }
   }
   return null;
 }
 
-export function resolveRustImport(rawImport, file, ctx) {
+export function resolveRustImport(rawImport, file, ctx, specifiers = []) {
   if (!rawImport || typeof rawImport !== 'string') return [];
   const src = rawImport.trim();
   if (!src) return [];
@@ -1286,16 +1367,15 @@ export function resolveRustImport(rawImport, file, ctx) {
   if (segments.length === 0) return [];
   const head = segments[0];
 
-  // External crates: anything not rooted at crate/super/self.
-  if (head !== 'crate' && head !== 'super' && head !== 'self') return [];
-
-  // Walk segments after the head to a base file path. We probe each
-  // successive prefix from longest to shortest so that `crate::a::b::Item`
-  // matches `a/b.rs` (with `Item` being a re-export inside) rather than
-  // failing because `a/b/Item.rs` doesn't exist.
+  // Resolve the base directory the rest of the path is anchored at:
+  //  - crate  -> this crate's src root (manifest-aware; honors [lib].path)
+  //  - super  -> one directory up from the importer
+  //  - self   -> the importer's own directory
+  //  - <crate name in the workspace> -> that crate's src root (cross-crate)
+  //  - anything else (std, third-party) -> external, unresolved
   let baseDir;
   if (head === 'crate') {
-    const crateSrc = findRustCrateSrc(importerDir, ctx.fileSet);
+    const crateSrc = findRustCrateSrc(importerDir, ctx);
     if (!crateSrc) {
       // Warn once per importer file (a single .rs file can have many
       // `use crate::...` statements; suppress duplicate warnings).
@@ -1312,25 +1392,46 @@ export function resolveRustImport(rawImport, file, ctx) {
     }
     baseDir = crateSrc;
   } else if (head === 'super') {
-    // Walk up one directory from the importer
     const parts = importerDir.split('/').filter(Boolean);
     if (parts.length === 0) return [];
     baseDir = parts.slice(0, -1).join('/');
-  } else {
-    // self::
+  } else if (head === 'self') {
     baseDir = importerDir;
+  } else if (ctx.rustCrates && ctx.rustCrates.has(head)) {
+    // Cross-crate: `use other_crate::module::Item;`. We match the crate name
+    // against the whole-workspace ident map, NOT the importing crate's
+    // declared [dependencies]. In a coherent workspace this is correct; the
+    // only failure mode is two crates sharing an ident (see loadCargoCrates'
+    // duplicate-ident warning), which is vanishingly rare and out of scope.
+    baseDir = ctx.rustCrates.get(head);
+  } else {
+    return [];
   }
 
   const rest = segments.slice(1);
-  // Try each prefix length from longest -> shortest. The empty rest case
-  // (e.g. bare `use crate;`) is unresolvable.
+  // Symbol/list imports with an explicit module path: probe each prefix from
+  // longest to shortest so `a::b::Item` matches `a/b.rs` (Item re-exported
+  // inside) rather than failing on a nonexistent `a/b/Item.rs`.
   for (let i = rest.length; i > 0; i--) {
     const prefix = rest.slice(0, i);
-    const base = baseDir
-      ? `${baseDir}/${prefix.join('/')}`
-      : prefix.join('/');
+    const base = baseDir ? `${baseDir}/${prefix.join('/')}` : prefix.join('/');
     const match = probeRustModule(base, ctx.fileSet);
     if (match) return [match];
+  }
+
+  // Bare-module import: `use crate::config;`, `use super::sibling;`,
+  // `use other_crate::thing;`. tree-sitter puts the module name in
+  // `specifiers`, not in `source`, so the loop above sees an empty `rest`.
+  // Probe each plain specifier as a module under baseDir and return every match.
+  if (rest.length === 0) {
+    const matches = [];
+    for (const spec of specifiers) {
+      if (!spec || spec === '*' || spec === 'self' || spec.includes('::')) continue;
+      const base = baseDir ? `${baseDir}/${spec}` : spec;
+      const match = probeRustModule(base, ctx.fileSet);
+      if (match) matches.push(match);
+    }
+    if (matches.length > 0) return matches;
   }
   return [];
 }
@@ -1443,7 +1544,7 @@ function resolveImport(imp, file, ctx) {
     return resolvePhpImport(src, file, ctx);
   }
   if (lang === 'rust') {
-    return resolveRustImport(src, file, ctx);
+    return resolveRustImport(src, file, ctx, imp.specifiers);
   }
   if (lang === 'c' || lang === 'cpp') {
     return resolveCppImport(src, file, ctx);

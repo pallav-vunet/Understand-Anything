@@ -1135,6 +1135,191 @@ describe('extract-import-map.mjs — Rust resolver', () => {
     expect(result.status).toBe(0);
     expect(result.output.importMap['src/inner/mod.rs']).toEqual(['src/sibling.rs']);
   });
+
+  it('resolves cross-crate use other_crate::module::item', () => {
+    projectRoot = setupTree({
+      'Cargo.toml': `[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n`,
+      'crates/core-utils/Cargo.toml': `[package]\nname = "test-core-utils"\nversion = "0.1.0"\n`,
+      'crates/core-utils/src/lib.rs': `pub mod math;\n`,
+      'crates/core-utils/src/math.rs': `pub fn add(a: i32, b: i32) -> i32 { a + b }\n`,
+      'crates/app/Cargo.toml':
+        `[package]\nname = "test-app"\nversion = "0.1.0"\n[dependencies]\ntest-core-utils = { path = "../core-utils" }\n`,
+      'crates/app/src/main.rs': `use test_core_utils::math::add;\nfn main() { let _ = add(1, 2); }\n`,
+    });
+
+    const result = runScript(projectRoot, {
+      projectRoot,
+      files: [
+        { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/core-utils/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/core-utils/src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/core-utils/src/math.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/app/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/app/src/main.rs', language: 'rust', fileCategory: 'code' },
+      ],
+    });
+
+    expect(result.status).toBe(0);
+    // crate name `test_core_utils` (hyphens->underscores) maps to its src dir.
+    expect(result.output.importMap['crates/app/src/main.rs']).toEqual([
+      'crates/core-utils/src/math.rs',
+    ]);
+  });
+
+  it('resolves intra-crate crate:: when [lib] path overrides the crate root', () => {
+    projectRoot = setupTree({
+      'Cargo.toml': `[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n`,
+      'crates/engine/Cargo.toml':
+        `[package]\nname = "test-engine"\nversion = "0.1.0"\n[lib]\npath = "src/mod.rs"\n`,
+      'crates/engine/src/mod.rs': `pub mod runner;\nuse crate::runner::Runner;\nfn boot() -> Runner { Runner }\n`,
+      'crates/engine/src/runner.rs': `pub struct Runner;\n`,
+    });
+
+    const result = runScript(projectRoot, {
+      projectRoot,
+      files: [
+        { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/engine/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/engine/src/mod.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/engine/src/runner.rs', language: 'rust', fileCategory: 'code' },
+      ],
+    });
+
+    expect(result.status).toBe(0);
+    // `use crate::runner::Runner;` resolves even though the crate root is
+    // src/mod.rs (not src/lib.rs); dedups with `mod runner;` to one edge.
+    expect(result.output.importMap['crates/engine/src/mod.rs']).toEqual([
+      'crates/engine/src/runner.rs',
+    ]);
+    // No "no crate root" warning should fire for this file.
+    expect(result.stderr).not.toContain('no crate root');
+  });
+
+  it('resolves bare-module use crate::<module>;', () => {
+    projectRoot = setupTree({
+      'Cargo.toml': `[package]\nname = "cu"\nversion = "0.1.0"\n`,
+      'src/lib.rs': `pub mod math;\npub mod text;\n`,
+      'src/math.rs': `pub fn add(a: i32, b: i32) -> i32 { a + b }\n`,
+      // bare module import: no `mod math;` here, so this is the ONLY path to
+      // the text.rs -> math.rs edge.
+      'src/text.rs': `use crate::math;\npub fn go(n: i32) -> i32 { math::add(n, n) }\n`,
+    });
+
+    const result = runScript(projectRoot, {
+      projectRoot,
+      files: [
+        { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'src/math.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'src/text.rs', language: 'rust', fileCategory: 'code' },
+      ],
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.output.importMap['src/text.rs']).toEqual(['src/math.rs']);
+  });
+
+  it('resolves grouped bare-module use crate::{a, b};', () => {
+    projectRoot = setupTree({
+      'Cargo.toml': `[package]\nname = "cu2"\nversion = "0.1.0"\n`,
+      'src/lib.rs': `pub mod math;\npub mod text;\npub mod api;\n`,
+      'src/math.rs': `pub fn add(a: i32, b: i32) -> i32 { a + b }\n`,
+      'src/text.rs': `pub fn shout(n: i32) -> String { format!("{}", n) }\n`,
+      // grouped bare-module import: both `math` and `text` are sibling modules
+      // declared in lib.rs, brought into scope here in one `use`.
+      'src/api.rs': `use crate::{math, text};\npub fn go(n: i32) -> i32 { let _ = text::shout(n); math::add(n, n) }\n`,
+    });
+
+    const result = runScript(projectRoot, {
+      projectRoot,
+      files: [
+        { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'src/math.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'src/text.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'src/api.rs', language: 'rust', fileCategory: 'code' },
+      ],
+    });
+
+    expect(result.status).toBe(0);
+    // Both grouped modules resolve (importMap values are sorted).
+    expect(result.output.importMap['src/api.rs']).toEqual([
+      'src/math.rs',
+      'src/text.rs',
+    ]);
+  });
+
+  it('does not let a root crate src become a false ancestor of a nested crate', () => {
+    projectRoot = setupTree({
+      // root crate at repo root
+      'Cargo.toml': `[package]\nname = "rootcrate"\nversion = "0.1.0"\n`,
+      'src/lib.rs': `pub mod util;\nuse crate::util::helper;\nfn boot() { helper(); }\n`,
+      'src/util.rs': `pub fn helper() {}\n`,
+      // nested crate under crates/leaf
+      'crates/leaf/Cargo.toml': `[package]\nname = "leaf"\nversion = "0.1.0"\n`,
+      'crates/leaf/src/lib.rs': `pub mod inner;\nuse crate::inner::go;\nfn boot() { go(); }\n`,
+      'crates/leaf/src/inner.rs': `pub fn go() {}\n`,
+    });
+
+    const result = runScript(projectRoot, {
+      projectRoot,
+      files: [
+        { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'src/util.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/leaf/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/leaf/src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/leaf/src/inner.rs', language: 'rust', fileCategory: 'code' },
+      ],
+    });
+
+    expect(result.status).toBe(0);
+    // root crate's crate:: resolves within the root crate only
+    expect(result.output.importMap['src/lib.rs']).toEqual(['src/util.rs']);
+    // nested crate's crate:: resolves within the nested crate only (NOT to root's src)
+    expect(result.output.importMap['crates/leaf/src/lib.rs']).toEqual([
+      'crates/leaf/src/inner.rs',
+    ]);
+  });
+
+  it('keeps the first crate on a duplicate identifier and warns', () => {
+    // `foo-bar` and `foo_bar` both normalize to the ident `foo_bar`.
+    projectRoot = setupTree({
+      'Cargo.toml': `[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n`,
+      'crates/a/Cargo.toml': `[package]\nname = "foo-bar"\nversion = "0.1.0"\n`,
+      'crates/a/src/lib.rs': `pub mod thing;\n`,
+      'crates/a/src/thing.rs': `pub fn t() {}\n`,
+      'crates/b/Cargo.toml': `[package]\nname = "foo_bar"\nversion = "0.1.0"\n`,
+      'crates/b/src/lib.rs': `pub mod thing;\n`,
+      'crates/b/src/thing.rs': `pub fn t() {}\n`,
+      'crates/app/Cargo.toml':
+        `[package]\nname = "consumer"\nversion = "0.1.0"\n`,
+      'crates/app/src/lib.rs': `use foo_bar::thing::t;\nfn boot() { t(); }\n`,
+    });
+
+    const result = runScript(projectRoot, {
+      projectRoot,
+      files: [
+        { path: 'Cargo.toml', language: 'toml', fileCategory: 'config' },
+        // crates/a is listed FIRST, so it wins the `foo_bar` ident.
+        { path: 'crates/a/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/a/src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/a/src/thing.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/b/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/b/src/lib.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/b/src/thing.rs', language: 'rust', fileCategory: 'code' },
+        { path: 'crates/app/Cargo.toml', language: 'toml', fileCategory: 'config' },
+        { path: 'crates/app/src/lib.rs', language: 'rust', fileCategory: 'code' },
+      ],
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("duplicate Rust crate identifier 'foo_bar'");
+    // first-by-file-order crate (crates/a) wins deterministically
+    expect(result.output.importMap['crates/app/src/lib.rs']).toEqual([
+      'crates/a/src/thing.rs',
+    ]);
+  });
 });
 
 describe('extract-import-map.mjs — C/C++ resolver', () => {
